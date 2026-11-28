@@ -90,6 +90,7 @@ module amrmpcomp_class
       ! Physical properties
       type(amrdata) :: visc                              !< Dynamic viscosity
       type(amrdata) :: beta                              !< Bulk viscosity
+      real(WP) :: gas_species_diffusivity=0.0_WP !< Common gas mass diffusivity [m^2/s]
       type(amrdata) :: diffL,diffG                       !< Phasic heat diffusivities
 
       ! Fluxes for get_dQdt
@@ -1521,6 +1522,9 @@ end subroutine get_cell_velocity
       real(WP), intent(in) :: time
       integer :: slvl,a
       real(WP) :: dx,dy,dz,dxi,dyi,dzi
+      real(WP), dimension(:,:,:,:), contiguous, pointer :: pTL,pTG,pDiffL,pDiffG
+      real(WP), dimension(:,:,:,:), contiguous, pointer :: pRHOG,pPG
+      real(WP) :: spacing(3)
       logical :: on_sl
       real(WP), dimension(:,:,:,:), contiguous, pointer :: pQold,pVFold,pPLICold,pPLold,pPGold,pVF,pBand,pRHOLold,pRHOGold
       real(WP), dimension(:,:,:,:), contiguous, pointer :: pYl,pYg
@@ -1797,8 +1801,7 @@ end subroutine get_cell_velocity
          real(WP), dimension(-1:+1) :: wxm,wym,wzm
          real(WP), parameter :: eps=1.0e-15_WP
          logical :: bandx,bandy,bandz,efx,efy,efz
-         real(WP), dimension(:,:,:,:), contiguous, pointer :: pU,pV,pW,pRHOL,pRHOG,pPL,pPG,pVisc,pBeta
-         real(WP), dimension(:,:,:,:), contiguous, pointer :: pTL,pTG,pDiffL,pDiffG
+         real(WP), dimension(:,:,:,:), contiguous, pointer :: pU,pV,pW,pRHOL,pPL,pVisc,pBeta
          real(WP), dimension(:,:,:,:), contiguous, pointer :: pFx,pFy,pFz
          real(WP), dimension(:,:,:,:), contiguous, pointer :: pFUx,pFUy,pFUz
          real(WP), dimension(:,:,:,:), contiguous, pointer :: pFVx,pFVy,pFVz
@@ -1813,6 +1816,7 @@ end subroutine get_cell_velocity
             dxi=1.0_WP/this%amr%dx(lvl)
             dyi=1.0_WP/this%amr%dy(lvl)
             dzi=1.0_WP/this%amr%dz(lvl)
+            spacing=[this%amr%dx(lvl),this%amr%dy(lvl),this%amr%dz(lvl)]
             ! The band only exists on the finest level
             on_sl=(lvl.eq.slvl)
             ! Loop over all tiles
@@ -1847,9 +1851,10 @@ end subroutine get_cell_velocity
                ! Pointers shared with the band momentum flux
                pVel(1)%p=>pU;  pVel(2)%p=>pV;  pVel(3)%p=>pW
                pM(1)%p  =>pFx; pM(2)%p  =>pFy; pM(3)%p  =>pFz
+               pVFold=>this%VFold%mf(lvl)%dataptr(mfi)
                if (on_sl) then
+                  pPLICold=>this%PLICold%dataptr(mfi)
                   pBand=>this%band%dataptr(mfi)
-                  pVFold=>this%VFold%mf(lvl)%dataptr(mfi)
                   do a=1,3; pF(a)%p=>this%SLF(a)%dataptr(mfi); end do
                   pVelold(1)%p=>this%Uold%mf(lvl)%dataptr(mfi)
                   pVelold(2)%p=>this%Vold%mf(lvl)%dataptr(mfi)
@@ -1897,10 +1902,7 @@ end subroutine get_cell_velocity
                         &            -0.5_WP*(pU(i,j,k,1)-abs(pU(i,j,k,1)))*this%gas%get_rhoe_from_p_rho(p=sum(wxm*pPG(i-1:i+1,j,k,1)),rho=rhom,y=yGm)
                      end if
                   end if
-                  if (.not.bandx.and.efx) then
-                     if (all(pVF(i-1:i,j,k,1).gt.VFhi).and.all(pTL(i-1:i,j,k,1).gt.0.0_WP)) pFx(i,j,k,3)=pFx(i,j,k,3)+0.5_WP*sum(pDiffL(i-1:i,j,k,1))*dxi*(pTL(i,j,k,1)-pTL(i-1,j,k,1))
-                     if (all(pVF(i-1:i,j,k,1).lt.VFlo).and.all(pTG(i-1:i,j,k,1).gt.0.0_WP)) pFx(i,j,k,4)=pFx(i,j,k,4)+0.5_WP*sum(pDiffG(i-1:i,j,k,1))*dxi*(pTG(i,j,k,1)-pTG(i-1,j,k,1))
-                  end if
+                  if (efx) call add_diffusion(1,[i,j,k])
                end do; end do; end do
                ! Y-faces
                do k=bx%lo(3)-1,bx%hi(3)+1; do j=bx%lo(2)-1,bx%hi(2)+2; do i=bx%lo(1)-1,bx%hi(1)+1
@@ -1942,10 +1944,7 @@ end subroutine get_cell_velocity
                         &            -0.5_WP*(pV(i,j,k,1)-abs(pV(i,j,k,1)))*this%gas%get_rhoe_from_p_rho(p=sum(wym*pPG(i,j-1:j+1,k,1)),rho=rhom,y=yGm)
                      end if
                   end if
-                  if (.not.bandy.and.efy) then
-                     if (all(pVF(i,j-1:j,k,1).gt.VFhi).and.all(pTL(i,j-1:j,k,1).gt.0.0_WP)) pFy(i,j,k,3)=pFy(i,j,k,3)+0.5_WP*sum(pDiffL(i,j-1:j,k,1))*dyi*(pTL(i,j,k,1)-pTL(i,j-1,k,1))
-                     if (all(pVF(i,j-1:j,k,1).lt.VFlo).and.all(pTG(i,j-1:j,k,1).gt.0.0_WP)) pFy(i,j,k,4)=pFy(i,j,k,4)+0.5_WP*sum(pDiffG(i,j-1:j,k,1))*dyi*(pTG(i,j,k,1)-pTG(i,j-1,k,1))
-                  end if
+                  if (efy) call add_diffusion(2,[i,j,k])
                end do; end do; end do
                ! Z-faces
                do k=bx%lo(3)-1,bx%hi(3)+2; do j=bx%lo(2)-1,bx%hi(2)+1; do i=bx%lo(1)-1,bx%hi(1)+1
@@ -1987,10 +1986,7 @@ end subroutine get_cell_velocity
                         &            -0.5_WP*(pW(i,j,k,1)-abs(pW(i,j,k,1)))*this%gas%get_rhoe_from_p_rho(p=sum(wzm*pPG(i,j,k-1:k+1,1)),rho=rhom,y=yGm)
                      end if
                   end if
-                  if (.not.bandz.and.efz) then
-                     if (all(pVF(i,j,k-1:k,1).gt.VFhi).and.all(pTL(i,j,k-1:k,1).gt.0.0_WP)) pFz(i,j,k,3)=pFz(i,j,k,3)+0.5_WP*sum(pDiffL(i,j,k-1:k,1))*dzi*(pTL(i,j,k,1)-pTL(i,j,k-1,1))
-                     if (all(pVF(i,j,k-1:k,1).lt.VFlo).and.all(pTG(i,j,k-1:k,1).gt.0.0_WP)) pFz(i,j,k,4)=pFz(i,j,k,4)+0.5_WP*sum(pDiffG(i,j,k-1:k,1))*dzi*(pTG(i,j,k,1)-pTG(i,j,k-1,1))
-                  end if
+                  if (efz) call add_diffusion(3,[i,j,k])
                end do; end do; end do
                ! xy-edge (FUy, FVx): convection (centered, or band interpolant) and shear stress
                do k=bx%lo(3),bx%hi(3); do j=bx%lo(2),bx%hi(2)+1; do i=bx%lo(1),bx%hi(1)+1
@@ -2144,6 +2140,59 @@ end subroutine get_cell_velocity
       this%wt_dQdt=this%wt_dQdt+(MPI_Wtime()-tw0)
 
    contains
+
+      !> Add minus the physical flux: the RHS uses positive face differences.
+      subroutine add_diffusion(axis,right)
+         use amrvof_geometry, only: shared_face_fraction
+         integer, intent(in) :: axis,right(3)
+         integer :: left(3),i,j,k,l,m,n,ns,side,cell(3)
+         real(WP) :: vf(2),kl(2),kg(2),rho(2),planes(4,2),origin(3),area,conductance
+         real(WP), dimension(this%gas%ns) :: y,h
+         real(WP), dimension(this%gas%ns-1) :: flux
+         left=right-eu(:,axis)
+         i=right(1); j=right(2); k=right(3)
+         l=left(1); m=left(2); n=left(3)
+         ns=this%gas%ns
+         kl=[pDiffL(l,m,n,1),pDiffL(i,j,k,1)]
+         kg=[pDiffG(l,m,n,1),pDiffG(i,j,k,1)]
+         if (minval(kl)<=0.and.minval(kg)<=0.and.(ns==1.or.this%gas_species_diffusivity<=0)) return
+         vf=[pVFold(l,m,n,1),pVFold(i,j,k,1)]
+         planes=0
+         do side=1,2
+            if (vf(side)<VFlo) then
+               planes(4,side)=-1
+            else if (vf(side)>VFhi) then
+               planes(4,side)=1
+            else
+               if (.not.on_sl) return ! Interface geometry lives on the finest level
+               cell=merge(left,right,side==1)
+               planes(:,side)=pPLICold(cell(1),cell(2),cell(3),:)
+            end if
+         end do
+         origin=[this%amr%xlo,this%amr%ylo,this%amr%zlo]+right*spacing
+         if (minval(kl)>0.and.min(pTL(l,m,n,1),pTL(i,j,k,1))>0.and.minval(vf)>=VFlo) then
+            area=shared_face_fraction(origin,spacing,axis,planes,.true.)
+            conductance=area*2*minval(kl)/(1+minval(kl)/maxval(kl))/spacing(axis)
+            pM(axis)%p(i,j,k,3)=pM(axis)%p(i,j,k,3)+conductance*(pTL(i,j,k,1)-pTL(l,m,n,1))
+         end if
+         if (maxval(vf)>VFhi.or.min(pTG(l,m,n,1),pTG(i,j,k,1))<=0) return
+         area=shared_face_fraction(origin,spacing,axis,planes,.false.)
+         if (area<=0) return
+         if (minval(kg)>0) then
+            conductance=area*2*minval(kg)/(1+minval(kg)/maxval(kg))/spacing(axis)
+            pM(axis)%p(i,j,k,4)=pM(axis)%p(i,j,k,4)+conductance*(pTG(i,j,k,1)-pTG(l,m,n,1))
+         end if
+         if (ns==1.or.this%gas_species_diffusivity<=0) return
+         rho=[pRHOG(l,m,n,1),pRHOG(i,j,k,1)]
+         if (minval(rho)<=0) return
+         conductance=area*2*minval(rho)/(1+minval(rho)/maxval(rho))*this%gas_species_diffusivity/spacing(axis)
+         flux=conductance*(pYg(i,j,k,:)-pYg(l,m,n,:))
+         y(:ns-1)=0.5_WP*(pYg(i,j,k,:)+pYg(l,m,n,:))
+         y(ns)=1-sum(y(:ns-1))
+         call this%gas%get_hk_from_p_T(0.5_WP*(pPG(l,m,n,1)+pPG(i,j,k,1)),0.5_WP*(pTG(l,m,n,1)+pTG(i,j,k,1)),y,h)
+         pM(axis)%p(i,j,k,this%Yg_lo:this%Yg_hi)=pM(axis)%p(i,j,k,this%Yg_lo:this%Yg_hi)+flux
+         pM(axis)%p(i,j,k,4)=pM(axis)%p(i,j,k,4)+dot_product(flux,h(:ns-1)-h(ns))
+      end subroutine add_diffusion
 
       !> WENO switch function
       real(WP) function weno_weight(ratio)
@@ -3421,6 +3470,7 @@ end subroutine get_cell_velocity
 
    !> Compute CFL numbers (convective, acoustic, viscous/heat diffusion, and capillary)
    subroutine get_cfl(this,dt,cfl)
+      use amrvof_geometry, only: shared_face_fraction
       use mathtools, only: Pi
       use parallel, only: MPI_REAL_WP
       use mpi_f08, only: MPI_ALLREDUCE,MPI_IN_PLACE,MPI_MAX
@@ -3433,7 +3483,13 @@ end subroutine get_cell_velocity
       integer :: lvl,i,j,k,ierr
       real(WP), dimension(:,:,:,:), contiguous, pointer :: pQ,pP,pU,pV,pW,pVisc,pBeta,pC
       real(WP), dimension(:,:,:,:), contiguous, pointer :: pVF,pRHOL,pRHOG,pIL,pIG,pDiffL,pDiffG,pYl,pYg,pTG
-      real(WP) :: dxi,dyi,dzi,rho,conv,pgrad,viscmax,alpha_heat
+      real(WP) :: dxi,dyi,dzi,rho,conv,pgrad,viscmax
+      real(WP) :: transport_cfl,inv_dx2,rateL,rateG,areaL,areaG
+      real(WP) :: spacing(3),origin(3),planes(4,2)
+      real(WP), dimension(:,:,:,:), contiguous, pointer :: pPLIC
+      integer :: axis,side,extent(3)
+      extent=[this%amr%nx,this%amr%ny,this%amr%nz]
+      transport_cfl=0.0_WP
       pYl=>null(); pYg=>null()
       ! Get convective CFL from parent
       call this%amrmpflow%get_cflc(dt=dt)
@@ -3449,10 +3505,13 @@ end subroutine get_cell_velocity
          dxi=1.0_WP/this%amr%dx(lvl)
          dyi=1.0_WP/this%amr%dy(lvl)
          dzi=1.0_WP/this%amr%dz(lvl)
+         spacing=[this%amr%dx(lvl),this%amr%dy(lvl),this%amr%dz(lvl)]
+         inv_dx2=sum(1/spacing**2,mask=extent>1)
          ! Loop over tiles
          call this%amr%mfiter_build(lvl,mfi)
          do while(mfi%next())
             ! Get data pointers
+            if (lvl==this%amr%maxlvl) pPLIC=>this%PLIC%dataptr(mfi)
             pQ=>this%Q%mf(lvl)%dataptr(mfi)
             pVisc=>this%visc%mf(lvl)%dataptr(mfi)
             pBeta=>this%beta%mf(lvl)%dataptr(mfi)
@@ -3472,15 +3531,35 @@ end subroutine get_cell_velocity
             bx=mfi%tilebox()
             do k=bx%lo(3),bx%hi(3); do j=bx%lo(2),bx%hi(2); do i=bx%lo(1),bx%hi(1)
                rho=max(pQ(i,j,k,1)+pQ(i,j,k,2),this%rho_floor)
-               ! Heat-diffusion CFL
-               alpha_heat=0.0_WP
-               if (pVF(i,j,k,1).gt.VFhi.and.pRHOL(i,j,k,1).gt.0.0_WP) then
-                  alpha_heat=pDiffL(i,j,k,1)/max(pRHOL(i,j,k,1)*this%liq%get_cv_from_rho_e(rho=pRHOL(i,j,k,1),e=pIL(i,j,k,1),y=cached_y(this%liq%ns,pYl,i,j,k)),tiny(1.0_WP))
-               else if (pVF(i,j,k,1).lt.VFlo.and.pRHOG(i,j,k,1).gt.0.0_WP) then
-                  alpha_heat=pDiffG(i,j,k,1)/max(pRHOG(i,j,k,1)*this%gas%get_cv_from_rho_e(rho=pRHOG(i,j,k,1),e=pIG(i,j,k,1),y=cached_y(this%gas%ns,pYg,i,j,k)),tiny(1.0_WP))
+               ! Bound the sum of all face conductances per unit phase capacity.
+               ! Each harmonic face coefficient is at most twice its cell value and aperture <= 1.
+               rateL=0; rateG=0
+               if (pVF(i,j,k,1)>=VFlo.and.pRHOL(i,j,k,1)>0.and.pDiffL(i,j,k,1)>0) then
+                  rateL=pDiffL(i,j,k,1)/(pVF(i,j,k,1)*pRHOL(i,j,k,1)*this%liq%get_cv_from_rho_e( &
+                     pRHOL(i,j,k,1),pIL(i,j,k,1),cached_y(this%liq%ns,pYl,i,j,k)))
                end if
-               ! Viscous CFL with the longitudinal coefficient (beta+4*visc/3)/rho, or the thermal diffusivity if larger
-               viscmax=max((pBeta(i,j,k,1)+4.0_WP*pVisc(i,j,k,1)/3.0_WP)/rho,alpha_heat)
+               if (pVF(i,j,k,1)<=VFhi.and.pRHOG(i,j,k,1)>0) then
+                  if (pDiffG(i,j,k,1)>0) rateG=pDiffG(i,j,k,1)/(pRHOG(i,j,k,1)*this%gas%get_cv_from_rho_e( &
+                     pRHOG(i,j,k,1),pIG(i,j,k,1),cached_y(this%gas%ns,pYg,i,j,k)))
+                  if (this%gas%ns>1) rateG=max(rateG,this%gas_species_diffusivity)
+                  rateG=rateG/(1-pVF(i,j,k,1))
+               end if
+               areaL=2*inv_dx2; areaG=2*inv_dx2
+               if (lvl==this%amr%maxlvl.and.pVF(i,j,k,1)>=VFlo.and.pVF(i,j,k,1)<=VFhi.and.max(rateL,rateG)>0) then
+                  ! A shared aperture is bounded by this cell's own trace.
+                  planes(:,1)=pPLIC(i,j,k,:); planes(:,2)=planes(:,1)
+                  areaL=0; areaG=0
+                  do axis=1,3
+                     if (extent(axis)==1) cycle
+                     do side=0,1
+                        origin=[this%amr%xlo,this%amr%ylo,this%amr%zlo]+([i,j,k]+side*eu(:,axis))*spacing
+                        if (rateL>0) areaL=areaL+shared_face_fraction(origin,spacing,axis,planes,.true.)/spacing(axis)**2
+                        if (rateG>0) areaG=areaG+shared_face_fraction(origin,spacing,axis,planes,.false.)/spacing(axis)**2
+                     end do
+                  end do
+               end if
+               transport_cfl=max(transport_cfl,2*dt*max(rateL*areaL,rateG*areaG))
+               viscmax=(pBeta(i,j,k,1)+4.0_WP*pVisc(i,j,k,1)/3.0_WP)/rho
                if (this%amr%nx.gt.1) this%CFLv_x=max(this%CFLv_x,4.0_WP*viscmax*dt*dxi**2)
                if (this%amr%ny.gt.1) this%CFLv_y=max(this%CFLv_y,4.0_WP*viscmax*dt*dyi**2)
                if (this%amr%nz.gt.1) this%CFLv_z=max(this%CFLv_z,4.0_WP*viscmax*dt*dzi**2)
@@ -3513,9 +3592,10 @@ end subroutine get_cell_velocity
       call MPI_ALLREDUCE(MPI_IN_PLACE,this%CFLv_z,1,MPI_REAL_WP,MPI_MAX,this%amr%comm,ierr)
       call MPI_ALLREDUCE(MPI_IN_PLACE,this%CFLst ,1,MPI_REAL_WP,MPI_MAX,this%amr%comm,ierr)
       call MPI_ALLREDUCE(MPI_IN_PLACE,this%CFLchem,1,MPI_REAL_WP,MPI_MAX,this%amr%comm,ierr)
+      call MPI_ALLREDUCE(MPI_IN_PLACE,transport_cfl,1,MPI_REAL_WP,MPI_MAX,this%amr%comm,ierr)
       ! Return max CFL
       cfl=max(this%CFLc_x,this%CFLc_y,this%CFLc_z,this%CFLv_x,this%CFLv_y,this%CFLv_z)
-      cfl=max(cfl,this%CFLa_x,this%CFLa_y,this%CFLa_z,this%CFLst)
+      cfl=max(cfl,this%CFLa_x,this%CFLa_y,this%CFLa_z,this%CFLst,transport_cfl)
    end subroutine get_cfl
 
    ! ============================================================================

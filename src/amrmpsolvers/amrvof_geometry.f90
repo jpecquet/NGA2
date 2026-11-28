@@ -8,7 +8,7 @@ module amrvof_geometry
    ! Expose tables and routines
    public :: tet_map, cut_side, cut_v1, cut_v2, cut_vtet
    public :: cut_ntets, cut_nvert, cut_nntet
-   public :: get_plane_dist
+   public :: shared_face_fraction, get_plane_dist
    public :: tet_vol, tet_sign, poly_area, cut_tet_vol, cut_hex_vol
    public :: correct_flux_poly
    public :: cut_hex_polygon, hex_poly_nvert
@@ -364,6 +364,47 @@ contains
       a=vert(:,1)-vert(:,4); b=vert(:,2)-vert(:,4); c=vert(:,3)-vert(:,4)
       s=sign(1.0_WP,-(a(1)*(b(2)*c(3)-c(2)*b(3))-a(2)*(b(1)*c(3)-c(1)*b(3))+a(3)*(b(1)*c(2)-c(1)*b(2))))
    end function tet_sign
+
+   !> Fraction of a Cartesian face inside both adjacent phase half-spaces.
+   !> Clip the unit square by each PLIC trace. Pure phases use constant planes.
+   pure function shared_face_fraction(origin,spacing,axis,planes,liquid) result(fraction)
+      real(WP), intent(in) :: origin(3),spacing(3),planes(4,2)
+      integer, intent(in) :: axis
+      logical, intent(in) :: liquid
+      real(WP) :: fraction,vertices(2,6),out(2,6),d(6),offset,slope(2)
+      integer :: n,count,side,v,prev,t1,t2
+      t1=mod(axis,3)+1; t2=mod(t1,3)+1
+      vertices(:,1:4)=reshape([0,0,1,0,1,1,0,1],[2,4])
+      n=4; fraction=0.0_WP
+      do side=1,2
+         offset=dot_product(planes(1:3,side),origin)-planes(4,side)
+         slope=planes([t1,t2],side)*spacing([t1,t2])
+         d(:n)=offset+matmul(slope,vertices(:,:n))
+         if (liquid) d(:n)=-d(:n)
+         if (all(d(:n)<=0.0_WP)) return
+         if (all(d(:n)>=0.0_WP)) cycle
+         count=0; prev=n
+         do v=1,n
+            if ((d(v)>0.and.d(prev)<0).or.(d(prev)>0.and.d(v)<0)) then
+               count=count+1
+               out(:,count)=vertices(:,prev)+d(prev)/(d(prev)-d(v))*(vertices(:,v)-vertices(:,prev))
+            end if
+            if (d(v)>=0) then
+               count=count+1
+               out(:,count)=vertices(:,v)
+            end if
+            prev=v
+         end do
+         n=count
+         vertices(:,:n)=out(:,:n)
+      end do
+      prev=n
+      do v=1,n
+         fraction=fraction+vertices(1,prev)*vertices(2,v)-vertices(2,prev)*vertices(1,v)
+         prev=v
+      end do
+      fraction=min(1.0_WP,0.5_WP*abs(fraction))
+   end function shared_face_fraction
 
    !> Compute area of a convex polygon with nv vertices via triangle fan
    !> verts(:,1:nv) are the polygon vertices in cyclic order
