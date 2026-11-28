@@ -647,6 +647,7 @@ contains
       call this%IL%reset_level(lvl,ba,dm); call this%IG%reset_level(lvl,ba,dm)
       call this%PL%reset_level(lvl,ba,dm); call this%PG%reset_level(lvl,ba,dm)
       call this%TL%reset_level(lvl,ba,dm); call this%TG%reset_level(lvl,ba,dm); call this%HRR%reset_level(lvl,ba,dm)
+      call this%HRR%setval(val=0.0_WP,lvl=lvl)  ! diagnostic only, not interpolated: zero until the next apply_reaction
       call this%RHOLold%reset_level(lvl,ba,dm); call this%RHOGold%reset_level(lvl,ba,dm)
       call this%PLold%reset_level(lvl,ba,dm); call this%PGold%reset_level(lvl,ba,dm)
       if (this%liq%ns.gt.1) then
