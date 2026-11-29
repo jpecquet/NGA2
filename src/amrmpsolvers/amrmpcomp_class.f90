@@ -2,7 +2,8 @@
 module amrmpcomp_class
    use iso_c_binding,     only: c_ptr,c_loc,c_f_pointer
    use precision,         only: WP
-   use amrdata_class,     only: amrdata
+   use amrdata_class,     only: amrdata,interp_none
+   use amrmg_class,       only: amrmg,amrmg_varcoef
    use amrmpflow_class,   only: amrmpflow
    use amrvof_class,      only: VFlo,VFhi,vol_eps,BC_LIQ,BC_GAS,BC_REFLECT,BC_USER
    use amrex_amr_module,  only: amrex_box,amrex_boxarray,amrex_distromap,amrex_mfiter,amrex_multifab
@@ -20,6 +21,7 @@ module amrmpcomp_class
    ! sum(m*u_a(b+e_a)) per phase and momentum axis, the gas isentrope sum (17) of the sliver step, then the species
    ! partial densities Q(5:nQ) at isl+q-4 (the component count nSLF is a solver field)
    integer, parameter :: isl=17
+
 
    ! Unit vectors
    integer, dimension(3,3), parameter :: eu=reshape([1,0,0,0,1,0,0,0,1],[3,3])
@@ -91,7 +93,10 @@ module amrmpcomp_class
       type(amrdata) :: visc                              !< Dynamic viscosity
       type(amrdata) :: beta                              !< Bulk viscosity
       real(WP) :: gas_species_diffusivity=0.0_WP !< Common gas mass diffusivity [m^2/s]
-      type(amrdata) :: diffL,diffG                       !< Phasic heat diffusivities
+      real(WP) :: min_diffusive_fraction=0.05_WP  !< Below this phase fraction, cap the diffusive aperture by fraction/this value
+      type(amrdata) :: diffL,diffG                       !< Phasic thermal conductivities
+      logical :: implicit_gas_conduction=.false.         !< Configure before initialize
+      type(amrmg), private :: gas_heat_solver
 
       ! Fluxes for get_dQdt
       type(amrex_multifab), dimension(:), allocatable :: Fx,Fy,Fz     !< Phasic mass and internal energy fluxes (faces)
@@ -121,6 +126,7 @@ module amrmpcomp_class
       real(WP) :: CFLp=0.0_WP                                !< Pressure+convection
       real(WP) :: CFLa_x=0.0_WP,CFLa_y=0.0_WP,CFLa_z=0.0_WP  !< Acoustic
       real(WP) :: CFLv_x=0.0_WP,CFLv_y=0.0_WP,CFLv_z=0.0_WP  !< Viscous
+      real(WP) :: CFLtransport=0.0_WP                     !< Explicit conduction and species diffusion
       real(WP) :: CFLst=0.0_WP                               !< Capillary
       real(WP) :: CFLchem=0.0_WP                             !< Chemical: dt times the largest reaction rate (not in get_cfl's cfl)
 
@@ -479,6 +485,16 @@ contains
             call this%amr%set_get_cost  (amrmpcomp_get_cost,  c_loc(this))
       end select
 
+      if (this%implicit_gas_conduction) then
+         select type (gas=>this%gas)
+         type is (igmix_t)
+            call this%gas_heat_solver%initialize(amr,amrmg_varcoef)
+            this%gas_heat_solver%alpha=1.0_WP
+         class default
+            call die('[amrmpcomp initialize] implicit gas conduction requires the calorically perfect igmix EOS')
+         end select
+      end if
+
       ! Print solver info
       call this%print()
 
@@ -488,6 +504,7 @@ contains
    subroutine finalize(this)
       implicit none
       class(amrmpcomp), intent(inout) :: this
+      if (this%gas_heat_solver%type==amrmg_varcoef) call this%gas_heat_solver%finalize()
       call this%rhoU%finalize(); call this%rhoUold%finalize()
       call this%rhoV%finalize(); call this%rhoVold%finalize()
       call this%rhoW%finalize(); call this%rhoWold%finalize()
@@ -1525,6 +1542,7 @@ end subroutine get_cell_velocity
       real(WP), dimension(:,:,:,:), contiguous, pointer :: pTL,pTG,pDiffL,pDiffG
       real(WP), dimension(:,:,:,:), contiguous, pointer :: pRHOG,pPG
       real(WP) :: spacing(3)
+      integer :: extent(3)
       logical :: on_sl
       real(WP), dimension(:,:,:,:), contiguous, pointer :: pQold,pVFold,pPLICold,pPLold,pPGold,pVF,pBand,pRHOLold,pRHOGold
       real(WP), dimension(:,:,:,:), contiguous, pointer :: pYl,pYg
@@ -1533,6 +1551,7 @@ end subroutine get_cell_velocity
 
       tw0=MPI_Wtime(); tw1=tw0
       pYl=>null(); pYg=>null()
+      extent=[this%amr%nx,this%amr%ny,this%amr%nz]
       ! Build the band on the finest level
       if (this%amr%clvl().lt.this%amr%maxlvl) call die('[amrmpcomp get_dQdt] the finest level must exist')
       slvl=this%amr%maxlvl
@@ -1852,6 +1871,7 @@ end subroutine get_cell_velocity
                pVel(1)%p=>pU;  pVel(2)%p=>pV;  pVel(3)%p=>pW
                pM(1)%p  =>pFx; pM(2)%p  =>pFy; pM(3)%p  =>pFz
                pVFold=>this%VFold%mf(lvl)%dataptr(mfi)
+               nullify(pPLICold)
                if (on_sl) then
                   pPLICold=>this%PLICold%dataptr(mfi)
                   pBand=>this%band%dataptr(mfi)
@@ -2143,50 +2163,22 @@ end subroutine get_cell_velocity
 
       !> Add minus the physical flux: the RHS uses positive face differences.
       subroutine add_diffusion(axis,right)
-         use amrvof_geometry, only: shared_face_fraction
          integer, intent(in) :: axis,right(3)
-         integer :: left(3),i,j,k,l,m,n,ns,side,cell(3)
-         real(WP) :: vf(2),kl(2),kg(2),rho(2),planes(4,2),origin(3),area,conductance
+         integer :: left(3),i,j,k,l,m,n,ns
+         real(WP) :: coefficient(3)
          real(WP), dimension(this%gas%ns) :: y,h
          real(WP), dimension(this%gas%ns-1) :: flux
+         if (extent(axis)==1) return
+         coefficient=transport_face(this,axis,right,spacing,pVFold,pPLICold,pTL,pTG,pDiffL,pDiffG,pRHOG, &
+            gas_heat=.not.this%implicit_gas_conduction)/spacing(axis)
          left=right-eu(:,axis)
          i=right(1); j=right(2); k=right(3)
          l=left(1); m=left(2); n=left(3)
+         if (coefficient(1)>0) pM(axis)%p(i,j,k,3)=pM(axis)%p(i,j,k,3)+coefficient(1)*(pTL(i,j,k,1)-pTL(l,m,n,1))
+         if (coefficient(2)>0) pM(axis)%p(i,j,k,4)=pM(axis)%p(i,j,k,4)+coefficient(2)*(pTG(i,j,k,1)-pTG(l,m,n,1))
+         if (coefficient(3)<=0) return
          ns=this%gas%ns
-         kl=[pDiffL(l,m,n,1),pDiffL(i,j,k,1)]
-         kg=[pDiffG(l,m,n,1),pDiffG(i,j,k,1)]
-         if (minval(kl)<=0.and.minval(kg)<=0.and.(ns==1.or.this%gas_species_diffusivity<=0)) return
-         vf=[pVFold(l,m,n,1),pVFold(i,j,k,1)]
-         planes=0
-         do side=1,2
-            if (vf(side)<VFlo) then
-               planes(4,side)=-1
-            else if (vf(side)>VFhi) then
-               planes(4,side)=1
-            else
-               if (.not.on_sl) return ! Interface geometry lives on the finest level
-               cell=merge(left,right,side==1)
-               planes(:,side)=pPLICold(cell(1),cell(2),cell(3),:)
-            end if
-         end do
-         origin=[this%amr%xlo,this%amr%ylo,this%amr%zlo]+right*spacing
-         if (minval(kl)>0.and.min(pTL(l,m,n,1),pTL(i,j,k,1))>0.and.minval(vf)>=VFlo) then
-            area=shared_face_fraction(origin,spacing,axis,planes,.true.)
-            conductance=area*2*minval(kl)/(1+minval(kl)/maxval(kl))/spacing(axis)
-            pM(axis)%p(i,j,k,3)=pM(axis)%p(i,j,k,3)+conductance*(pTL(i,j,k,1)-pTL(l,m,n,1))
-         end if
-         if (maxval(vf)>VFhi.or.min(pTG(l,m,n,1),pTG(i,j,k,1))<=0) return
-         area=shared_face_fraction(origin,spacing,axis,planes,.false.)
-         if (area<=0) return
-         if (minval(kg)>0) then
-            conductance=area*2*minval(kg)/(1+minval(kg)/maxval(kg))/spacing(axis)
-            pM(axis)%p(i,j,k,4)=pM(axis)%p(i,j,k,4)+conductance*(pTG(i,j,k,1)-pTG(l,m,n,1))
-         end if
-         if (ns==1.or.this%gas_species_diffusivity<=0) return
-         rho=[pRHOG(l,m,n,1),pRHOG(i,j,k,1)]
-         if (minval(rho)<=0) return
-         conductance=area*2*minval(rho)/(1+minval(rho)/maxval(rho))*this%gas_species_diffusivity/spacing(axis)
-         flux=conductance*(pYg(i,j,k,:)-pYg(l,m,n,:))
+         flux=coefficient(3)*(pYg(i,j,k,:)-pYg(l,m,n,:))
          y(:ns-1)=0.5_WP*(pYg(i,j,k,:)+pYg(l,m,n,:))
          y(ns)=1-sum(y(:ns-1))
          call this%gas%get_hk_from_p_T(0.5_WP*(pPG(l,m,n,1)+pPG(i,j,k,1)),0.5_WP*(pTG(l,m,n,1)+pTG(i,j,k,1)),y,h)
@@ -3148,6 +3140,10 @@ end subroutine get_cell_velocity
          call this%amr%mfiter_destroy(mfi)
          if (lvl.lt.this%amr%clvl()) call amrex_imultifab_destroy(mask)
       end do
+      if (this%implicit_gas_conduction) then
+         call this%Q%fill(time=time)
+         call conduct_gas_heat(this,dt,time)
+      end if
       ! Without a relaxation model or the finest level, restrict and return
       if (.not.associated(this%relax).or.this%amr%clvl().lt.this%amr%maxlvl) then
          call this%restrict_Q(time)
@@ -3468,9 +3464,224 @@ end subroutine get_cell_velocity
       this%wt_visc=this%wt_visc+(MPI_Wtime()-tw0)
    end subroutine add_vreman
 
+   !> Aperture-weighted face coefficients for liquid heat, gas heat and gas species transport.
+   function transport_face(this,axis,right,spacing,vf,geometry,tl,tg,kl,kg,rhog,gas_heat) result(coefficient)
+      use amrvof_geometry, only: shared_face_fraction
+      class(amrmpcomp), intent(in) :: this
+      integer, intent(in) :: axis,right(3)
+      real(WP), intent(in) :: spacing(3)
+      real(WP), pointer, contiguous, intent(in) :: vf(:,:,:,:),geometry(:,:,:,:),tl(:,:,:,:),tg(:,:,:,:)
+      real(WP), pointer, contiguous, intent(in) :: kl(:,:,:,:),kg(:,:,:,:),rhog(:,:,:,:)
+      logical, intent(in) :: gas_heat
+      real(WP) :: coefficient(3),fractions(2),planes(4,2),origin(3),area,conductivity(2),rho(2)
+      logical :: liquid_on,gas_on,species_on
+      integer :: left(3),cell(3),side,i,j,k,l,m,n
+      coefficient=0
+      left=right-eu(:,axis)
+      i=right(1); j=right(2); k=right(3)
+      l=left(1); m=left(2); n=left(3)
+      fractions=[vf(l,m,n,1),vf(i,j,k,1)]
+      liquid_on=minval(fractions)>=VFlo.and.min(kl(l,m,n,1),kl(i,j,k,1),tl(l,m,n,1),tl(i,j,k,1))>0
+      gas_on=gas_heat.and.min(kg(l,m,n,1),kg(i,j,k,1))>0
+      species_on=this%gas%ns>1.and.this%gas_species_diffusivity>0.and.min(rhog(l,m,n,1),rhog(i,j,k,1))>0
+      if (maxval(fractions)>VFhi.or.min(tg(l,m,n,1),tg(i,j,k,1))<=0) then
+         gas_on=.false.
+         species_on=.false.
+      end if
+      if (.not.(liquid_on.or.gas_on.or.species_on)) return
+      planes=0
+      do side=1,2
+         if (fractions(side)<VFlo) then
+            planes(4,side)=-1
+         else if (fractions(side)>VFhi) then
+            planes(4,side)=1
+         else
+            if (.not.associated(geometry)) return
+            cell=merge(left,right,side==1)
+            planes(:,side)=geometry(cell(1),cell(2),cell(3),:)
+         end if
+      end do
+      origin=[this%amr%xlo,this%amr%ylo,this%amr%zlo]+right*spacing
+      if (liquid_on) then
+         area=min(shared_face_fraction(origin,spacing,axis,planes,.true.),minval(fractions)/this%min_diffusive_fraction)
+         conductivity=[kl(l,m,n,1),kl(i,j,k,1)]
+         coefficient(1)=area*2*minval(conductivity)/(1+minval(conductivity)/maxval(conductivity))
+      end if
+      if (.not.(gas_on.or.species_on)) return
+      area=min(shared_face_fraction(origin,spacing,axis,planes,.false.),(1-maxval(fractions))/this%min_diffusive_fraction)
+      if (gas_on) then
+         conductivity=[kg(l,m,n,1),kg(i,j,k,1)]
+         coefficient(2)=area*2*minval(conductivity)/(1+minval(conductivity)/maxval(conductivity))
+      end if
+      if (species_on) then
+         rho=[rhog(l,m,n,1),rhog(i,j,k,1)]
+         coefficient(3)=area*2*minval(rho)/(1+minval(rho)/maxval(rho))*this%gas_species_diffusivity
+      end if
+   end function transport_face
+
+   !> Assemble the same face coefficients on the current geometry for CFL estimation or the implicit solve.
+   subroutine build_transport_faces(this,faces,gas_heat)
+      use amrex_interface, only: amrmfab_average_down_face
+      class(amrmpcomp), intent(inout) :: this
+      type(amrdata), intent(inout) :: faces(3)
+      logical, intent(in) :: gas_heat
+      type(amrex_mfiter) :: mfi
+      type(amrex_box) :: bx
+      real(WP), pointer, contiguous :: vf(:,:,:,:),planes(:,:,:,:),tl(:,:,:,:),tg(:,:,:,:),kl(:,:,:,:),kg(:,:,:,:),rho(:,:,:,:),b(:,:,:,:)
+      real(WP) :: spacing(3)
+      integer :: extent(3),axis,lvl,i,j,k
+      extent=[this%amr%nx,this%amr%ny,this%amr%nz]
+      do axis=1,3
+         call faces(axis)%initialize(this%amr,'transport_face',3,0,nodal=eu(:,axis)==1,interp=interp_none)
+         call faces(axis)%reset()
+         call faces(axis)%setval(0.0_WP)
+      end do
+      do lvl=0,this%amr%clvl()
+         spacing=[this%amr%dx(lvl),this%amr%dy(lvl),this%amr%dz(lvl)]
+         call this%amr%mfiter_build(lvl,mfi)
+         do while (mfi%next())
+            vf=>this%VF%mf(lvl)%dataptr(mfi)
+            nullify(planes)
+            if (lvl==this%amr%maxlvl) planes=>this%PLIC%dataptr(mfi)
+            tl=>this%TL%mf(lvl)%dataptr(mfi); tg=>this%TG%mf(lvl)%dataptr(mfi)
+            kl=>this%diffL%mf(lvl)%dataptr(mfi); kg=>this%diffG%mf(lvl)%dataptr(mfi)
+            rho=>this%RHOG%mf(lvl)%dataptr(mfi)
+            do axis=1,3
+               if (extent(axis)==1) cycle
+               b=>faces(axis)%mf(lvl)%dataptr(mfi)
+               bx=mfi%nodaltilebox(axis)
+               do k=bx%lo(3),bx%hi(3); do j=bx%lo(2),bx%hi(2); do i=bx%lo(1),bx%hi(1)
+                  b(i,j,k,:)=transport_face(this,axis,[i,j,k],spacing,vf,planes,tl,tg,kl,kg,rho,gas_heat)
+               end do; end do; end do
+            end do
+         end do
+         call this%amr%mfiter_destroy(mfi)
+      end do
+      do lvl=this%amr%clvl(),1,-1
+         do axis=1,3
+            call amrmfab_average_down_face(faces(axis)%mf(lvl),faces(axis)%mf(lvl-1), &
+               [this%amr%rrefx(lvl-1),this%amr%rrefy(lvl-1),this%amr%rrefz(lvl-1)],this%amr%geom(lvl-1))
+         end do
+      end do
+   end subroutine build_transport_faces
+
+   !> Backward Euler gas conduction on the current interface; species and phase masses are fixed.
+   subroutine conduct_gas_heat(this,dt,time)
+      use amrex_amr_module, only: amrex_bc_ext_dir
+      class(amrmpcomp), intent(inout) :: this
+      real(WP), intent(in) :: dt,time
+      type(amrdata) :: faces(3),bcoef(3),acoef,rhs
+      type(amrex_mfiter) :: mfi
+      type(amrex_box) :: bx,domain
+      type(fab_ptr) :: face(3)
+      real(WP), pointer, contiguous :: q(:,:,:,:),tg(:,:,:,:),a(:,:,:,:),r(:,:,:,:),solution(:,:,:,:)
+      real(WP) :: capacity,boundary_weight,inv_dx2(3),cv
+      integer :: axis,lvl,i,j,k,ghost(3),upper(3)
+      logical :: heat_on,periodic(3)
+      heat_on=.false.
+      do lvl=0,this%amr%clvl()
+         if (this%diffG%get_max(lvl)>0) heat_on=.true.
+      end do
+      if (.not.heat_on.or.dt<=0) return
+      call this%get_primitive(this%Q,this%rhoU,this%rhoV,this%rhoW,time)
+      call build_transport_faces(this,faces,gas_heat=.true.)
+      do axis=1,3
+         call bcoef(axis)%initialize(this%amr,'gas_heat_face',1,0,nodal=eu(:,axis)==1,interp=interp_none)
+         call bcoef(axis)%reset()
+         call bcoef(axis)%copy(src=faces(axis),srccomp=2,ncomp=1)
+         call faces(axis)%finalize()
+      end do
+      call acoef%initialize(this%amr,'gas_heat_capacity',1,0,interp=interp_none)
+      call rhs%initialize(this%amr,'gas_heat_rhs',1,0,interp=interp_none)
+      call acoef%reset(); call rhs%reset()
+      periodic=[this%amr%xper,this%amr%yper,this%amr%zper]
+      do lvl=0,this%amr%clvl()
+         domain=this%amr%geom(lvl)%domain
+         inv_dx2=1/[this%amr%dx(lvl),this%amr%dy(lvl),this%amr%dz(lvl)]**2
+         call this%amr%mfiter_build(lvl,mfi)
+         do while (mfi%next())
+            q=>this%Q%mf(lvl)%dataptr(mfi); tg=>this%TG%mf(lvl)%dataptr(mfi)
+            a=>acoef%mf(lvl)%dataptr(mfi); r=>rhs%mf(lvl)%dataptr(mfi)
+            do axis=1,3
+               face(axis)%p=>bcoef(axis)%mf(lvl)%dataptr(mfi)
+            end do
+            bx=mfi%tilebox()
+            do k=bx%lo(3),bx%hi(3); do j=bx%lo(2),bx%hi(2); do i=bx%lo(1),bx%hi(1)
+               if (q(i,j,k,2)<=0.or.tg(i,j,k,1)<=0) then
+                  a(i,j,k,1)=1.0_WP
+                  r(i,j,k,1)=0.0_WP
+                  cycle
+               end if
+               cv=gas_heat_capacity(this,q,i,j,k)
+               capacity=q(i,j,k,2)*cv
+               a(i,j,k,1)=capacity
+               r(i,j,k,1)=capacity*tg(i,j,k,1)
+               ! Eliminate prescribed temperature ghosts into the diagonal and RHS.
+               ! The multigrid operator uses homogeneous Neumann on physical boundaries.
+               do axis=1,3
+                  if (periodic(axis)) cycle
+                  ghost=[i,j,k]
+                  if (ghost(axis)==domain%lo(axis).and.this%Q%lo_bc(axis,4)==amrex_bc_ext_dir) then
+                     ghost=ghost-eu(:,axis)
+                     boundary_weight=dt*inv_dx2(axis)*face(axis)%p(i,j,k,1)
+                     a(i,j,k,1)=a(i,j,k,1)+boundary_weight
+                     r(i,j,k,1)=r(i,j,k,1)+boundary_weight*tg(ghost(1),ghost(2),ghost(3),1)
+                  end if
+                  upper=[i,j,k]+eu(:,axis)
+                  if (upper(axis)==domain%hi(axis)+1.and.this%Q%hi_bc(axis,4)==amrex_bc_ext_dir) then
+                     boundary_weight=dt*inv_dx2(axis)*face(axis)%p(upper(1),upper(2),upper(3),1)
+                     a(i,j,k,1)=a(i,j,k,1)+boundary_weight
+                     r(i,j,k,1)=r(i,j,k,1)+boundary_weight*tg(upper(1),upper(2),upper(3),1)
+                  end if
+               end do
+            end do; end do; end do
+         end do
+         call this%amr%mfiter_destroy(mfi)
+      end do
+
+      this%gas_heat_solver%beta=dt
+      call this%gas_heat_solver%setup(acoef%mf,bcoef(1)%mf,bcoef(2)%mf,bcoef(3)%mf)
+      call this%gas_heat_solver%solve(rhs,phi0=this%TG)
+      do lvl=0,this%amr%clvl()
+         call this%amr%mfiter_build(lvl,mfi)
+         do while (mfi%next())
+            q=>this%Q%mf(lvl)%dataptr(mfi); tg=>this%TG%mf(lvl)%dataptr(mfi)
+            solution=>this%gas_heat_solver%sol%mf(lvl)%dataptr(mfi)
+            bx=mfi%tilebox()
+            do k=bx%lo(3),bx%hi(3); do j=bx%lo(2),bx%hi(2); do i=bx%lo(1),bx%hi(1)
+               if (q(i,j,k,2)<=0.or.tg(i,j,k,1)<=0) cycle
+               cv=gas_heat_capacity(this,q,i,j,k)
+               q(i,j,k,4)=q(i,j,k,4)+q(i,j,k,2)*cv*(solution(i,j,k,1)-tg(i,j,k,1))
+            end do; end do; end do
+         end do
+         call this%amr%mfiter_destroy(mfi)
+      end do
+      call this%gas_heat_solver%destroy()
+      call rhs%finalize(); call acoef%finalize()
+      do axis=1,3
+         call bcoef(axis)%finalize()
+      end do
+      call this%restrict_Q(time)
+   end subroutine conduct_gas_heat
+
+   !> With a calorically perfect mixture, the gas heat capacity depends only on the composition.
+   real(WP) function gas_heat_capacity(this,q,i,j,k) result(cv)
+      use messager, only: die
+      class(amrmpcomp), intent(in) :: this
+      real(WP), pointer, contiguous, intent(in) :: q(:,:,:,:)
+      integer, intent(in) :: i,j,k
+      select type (gas=>this%gas)
+      type is (igmix_t)
+         cv=dot_product(gas%cv,gas_y(this,q,i,j,k))
+      class default
+         call die('[amrmpcomp] implicit gas conduction requires the calorically perfect igmix EOS')
+      end select
+   end function gas_heat_capacity
+
    !> Compute CFL numbers (convective, acoustic, viscous/heat diffusion, and capillary)
    subroutine get_cfl(this,dt,cfl)
-      use amrvof_geometry, only: shared_face_fraction
+      use amrex_interface, only: amrmask_make_fine
+      use amrex_amr_module, only: amrex_imultifab,amrex_imultifab_build,amrex_imultifab_destroy
       use mathtools, only: Pi
       use parallel, only: MPI_REAL_WP
       use mpi_f08, only: MPI_ALLREDUCE,MPI_IN_PLACE,MPI_MAX
@@ -3482,14 +3693,27 @@ end subroutine get_cell_velocity
       type(amrex_box) :: bx
       integer :: lvl,i,j,k,ierr
       real(WP), dimension(:,:,:,:), contiguous, pointer :: pQ,pP,pU,pV,pW,pVisc,pBeta,pC
-      real(WP), dimension(:,:,:,:), contiguous, pointer :: pVF,pRHOL,pRHOG,pIL,pIG,pDiffL,pDiffG,pYl,pYg,pTG
+      real(WP), dimension(:,:,:,:), contiguous, pointer :: pVF,pRHOL,pRHOG,pIL,pIG,pYl,pYg,pTG
       real(WP) :: dxi,dyi,dzi,rho,conv,pgrad,viscmax
-      real(WP) :: transport_cfl,inv_dx2,rateL,rateG,areaL,areaG
-      real(WP) :: spacing(3),origin(3),planes(4,2)
-      real(WP), dimension(:,:,:,:), contiguous, pointer :: pPLIC
-      integer :: axis,side,extent(3)
-      extent=[this%amr%nx,this%amr%ny,this%amr%nz]
-      transport_cfl=0.0_WP
+      type(amrdata) :: faces(3)
+      type(fab_ptr) :: face(3)
+      type(amrex_imultifab) :: mask
+      integer, pointer, contiguous :: valid(:,:,:,:)
+      real(WP) :: conductance(3),inv_dx2(3),capacity
+      integer :: axis,upper(3)
+      logical :: transport,uncovered
+      this%CFLtransport=0.0_WP
+      transport=this%gas%ns>1.and.this%gas_species_diffusivity>0
+      if (.not.transport) then
+         do lvl=0,this%amr%clvl()
+            if (this%diffL%get_max(lvl)>0) transport=.true.
+            if (.not.this%implicit_gas_conduction) then
+               if (this%diffG%get_max(lvl)>0) transport=.true.
+            end if
+            if (transport) exit
+         end do
+      end if
+      if (transport) call build_transport_faces(this,faces,gas_heat=.not.this%implicit_gas_conduction)
       pYl=>null(); pYg=>null()
       ! Get convective CFL from parent
       call this%amrmpflow%get_cflc(dt=dt)
@@ -3505,13 +3729,21 @@ end subroutine get_cell_velocity
          dxi=1.0_WP/this%amr%dx(lvl)
          dyi=1.0_WP/this%amr%dy(lvl)
          dzi=1.0_WP/this%amr%dz(lvl)
-         spacing=[this%amr%dx(lvl),this%amr%dy(lvl),this%amr%dz(lvl)]
-         inv_dx2=sum(1/spacing**2,mask=extent>1)
+         inv_dx2=[dxi,dyi,dzi]**2
+         if (transport.and.lvl<this%amr%clvl()) then
+            call amrex_imultifab_build(mask,this%amr%ba(lvl),this%amr%dm(lvl),1,0)
+            call amrmask_make_fine(mask,this%amr%ba(lvl+1),[this%amr%rrefx(lvl),this%amr%rrefy(lvl),this%amr%rrefz(lvl)],0,1)
+         end if
          ! Loop over tiles
          call this%amr%mfiter_build(lvl,mfi)
          do while(mfi%next())
             ! Get data pointers
-            if (lvl==this%amr%maxlvl) pPLIC=>this%PLIC%dataptr(mfi)
+            if (transport) then
+               if (lvl<this%amr%clvl()) valid=>mask%dataptr(mfi)
+               do axis=1,3
+                  face(axis)%p=>faces(axis)%mf(lvl)%dataptr(mfi)
+               end do
+            end if
             pQ=>this%Q%mf(lvl)%dataptr(mfi)
             pVisc=>this%visc%mf(lvl)%dataptr(mfi)
             pBeta=>this%beta%mf(lvl)%dataptr(mfi)
@@ -3524,41 +3756,33 @@ end subroutine get_cell_velocity
             pRHOL=>this%RHOL%mf(lvl)%dataptr(mfi); pRHOG=>this%RHOG%mf(lvl)%dataptr(mfi)
             pTG=>this%TG%mf(lvl)%dataptr(mfi)
             pIL=>this%IL%mf(lvl)%dataptr(mfi); pIG=>this%IG%mf(lvl)%dataptr(mfi)
-            pDiffL=>this%diffL%mf(lvl)%dataptr(mfi); pDiffG=>this%diffG%mf(lvl)%dataptr(mfi)
             if (this%liq%ns.gt.1) pYl=>this%Yl%mf(lvl)%dataptr(mfi)
             if (this%gas%ns.gt.1) pYg=>this%Yg%mf(lvl)%dataptr(mfi)
             ! Loop over interior tiles
             bx=mfi%tilebox()
             do k=bx%lo(3),bx%hi(3); do j=bx%lo(2),bx%hi(2); do i=bx%lo(1),bx%hi(1)
                rho=max(pQ(i,j,k,1)+pQ(i,j,k,2),this%rho_floor)
-               ! Bound the sum of all face conductances per unit phase capacity.
-               ! Each harmonic face coefficient is at most twice its cell value and aperture <= 1.
-               rateL=0; rateG=0
-               if (pVF(i,j,k,1)>=VFlo.and.pRHOL(i,j,k,1)>0.and.pDiffL(i,j,k,1)>0) then
-                  rateL=pDiffL(i,j,k,1)/(pVF(i,j,k,1)*pRHOL(i,j,k,1)*this%liq%get_cv_from_rho_e( &
-                     pRHOL(i,j,k,1),pIL(i,j,k,1),cached_y(this%liq%ns,pYl,i,j,k)))
-               end if
-               if (pVF(i,j,k,1)<=VFhi.and.pRHOG(i,j,k,1)>0) then
-                  if (pDiffG(i,j,k,1)>0) rateG=pDiffG(i,j,k,1)/(pRHOG(i,j,k,1)*this%gas%get_cv_from_rho_e( &
-                     pRHOG(i,j,k,1),pIG(i,j,k,1),cached_y(this%gas%ns,pYg,i,j,k)))
-                  if (this%gas%ns>1) rateG=max(rateG,this%gas_species_diffusivity)
-                  rateG=rateG/(1-pVF(i,j,k,1))
-               end if
-               areaL=2*inv_dx2; areaG=2*inv_dx2
-               if (lvl==this%amr%maxlvl.and.pVF(i,j,k,1)>=VFlo.and.pVF(i,j,k,1)<=VFhi.and.max(rateL,rateG)>0) then
-                  ! A shared aperture is bounded by this cell's own trace.
-                  planes(:,1)=pPLIC(i,j,k,:); planes(:,2)=planes(:,1)
-                  areaL=0; areaG=0
-                  do axis=1,3
-                     if (extent(axis)==1) cycle
-                     do side=0,1
-                        origin=[this%amr%xlo,this%amr%ylo,this%amr%zlo]+([i,j,k]+side*eu(:,axis))*spacing
-                        if (rateL>0) areaL=areaL+shared_face_fraction(origin,spacing,axis,planes,.true.)/spacing(axis)**2
-                        if (rateG>0) areaG=areaG+shared_face_fraction(origin,spacing,axis,planes,.false.)/spacing(axis)**2
+               if (transport) then
+                  uncovered=.true.
+                  if (lvl<this%amr%clvl()) uncovered=valid(i,j,k,1)/=0
+                  if (uncovered) then
+                     conductance=0
+                     do axis=1,3
+                        upper=[i,j,k]+eu(:,axis)
+                        conductance=conductance+inv_dx2(axis)*(face(axis)%p(i,j,k,:)+face(axis)%p(upper(1),upper(2),upper(3),:))
                      end do
-                  end do
+                     if (conductance(1)>0.and.pQ(i,j,k,1)>0.and.pRHOL(i,j,k,1)>0) then
+                        capacity=pQ(i,j,k,1)*this%liq%get_cv_from_rho_e(pRHOL(i,j,k,1),pIL(i,j,k,1),cached_y(this%liq%ns,pYl,i,j,k))
+                        if (capacity>0) this%CFLtransport=max(this%CFLtransport,dt*conductance(1)/capacity)
+                     end if
+                     if (conductance(2)>0.and.pQ(i,j,k,2)>0.and.pRHOG(i,j,k,1)>0) then
+                        capacity=pQ(i,j,k,2)*this%gas%get_cv_from_rho_e(pRHOG(i,j,k,1),pIG(i,j,k,1),cached_y(this%gas%ns,pYg,i,j,k))
+                        if (capacity>0) this%CFLtransport=max(this%CFLtransport,dt*conductance(2)/capacity)
+                     end if
+                     if (conductance(3)>0.and.pQ(i,j,k,2)>0) &
+                        this%CFLtransport=max(this%CFLtransport,dt*conductance(3)/pQ(i,j,k,2))
+                  end if
                end if
-               transport_cfl=max(transport_cfl,2*dt*max(rateL*areaL,rateG*areaG))
                viscmax=(pBeta(i,j,k,1)+4.0_WP*pVisc(i,j,k,1)/3.0_WP)/rho
                if (this%amr%nx.gt.1) this%CFLv_x=max(this%CFLv_x,4.0_WP*viscmax*dt*dxi**2)
                if (this%amr%ny.gt.1) this%CFLv_y=max(this%CFLv_y,4.0_WP*viscmax*dt*dyi**2)
@@ -3581,7 +3805,13 @@ end subroutine get_cell_velocity
             end do; end do; end do
          end do
          call this%amr%mfiter_destroy(mfi)
+         if (transport.and.lvl<this%amr%clvl()) call amrex_imultifab_destroy(mask)
       end do
+      if (transport) then
+         do axis=1,3
+            call faces(axis)%finalize()
+         end do
+      end if
       ! Reduce across ranks
       call MPI_ALLREDUCE(MPI_IN_PLACE,this%CFLp  ,1,MPI_REAL_WP,MPI_MAX,this%amr%comm,ierr)
       call MPI_ALLREDUCE(MPI_IN_PLACE,this%CFLa_x,1,MPI_REAL_WP,MPI_MAX,this%amr%comm,ierr)
@@ -3592,10 +3822,10 @@ end subroutine get_cell_velocity
       call MPI_ALLREDUCE(MPI_IN_PLACE,this%CFLv_z,1,MPI_REAL_WP,MPI_MAX,this%amr%comm,ierr)
       call MPI_ALLREDUCE(MPI_IN_PLACE,this%CFLst ,1,MPI_REAL_WP,MPI_MAX,this%amr%comm,ierr)
       call MPI_ALLREDUCE(MPI_IN_PLACE,this%CFLchem,1,MPI_REAL_WP,MPI_MAX,this%amr%comm,ierr)
-      call MPI_ALLREDUCE(MPI_IN_PLACE,transport_cfl,1,MPI_REAL_WP,MPI_MAX,this%amr%comm,ierr)
+      call MPI_ALLREDUCE(MPI_IN_PLACE,this%CFLtransport,1,MPI_REAL_WP,MPI_MAX,this%amr%comm,ierr)
       ! Return max CFL
       cfl=max(this%CFLc_x,this%CFLc_y,this%CFLc_z,this%CFLv_x,this%CFLv_y,this%CFLv_z)
-      cfl=max(cfl,this%CFLa_x,this%CFLa_y,this%CFLa_z,this%CFLst,transport_cfl)
+      cfl=max(cfl,this%CFLa_x,this%CFLa_y,this%CFLa_z,this%CFLst,this%CFLtransport)
    end subroutine get_cfl
 
    ! ============================================================================
