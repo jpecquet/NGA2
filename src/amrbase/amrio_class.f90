@@ -180,8 +180,7 @@ contains
       integer, intent(in) :: step                  !< Step number
 
       integer :: lev, ierr, iunit, m, nb
-      character(len=str_long) :: mfab_path
-      character(len=str_medium) :: header_file
+      character(len=str_long) :: mfab_path, header_file
       type(data_node), pointer :: current
       type(mfab_node), pointer :: mfcurrent
       type(scalar_node), pointer :: scurrent
@@ -287,8 +286,7 @@ contains
       integer, intent(out), optional :: finest_level           !< Finest AMR level
 
       integer :: ierr, iunit, fl, nf, ns, i
-      character(len=str_long) :: line
-      character(len=str_medium) :: header_file, sname
+      character(len=str_long) :: line, header_file
       character(len=str_medium), allocatable :: names(:)
       real(WP) :: svalue
       real(WP), allocatable :: svalues(:)
